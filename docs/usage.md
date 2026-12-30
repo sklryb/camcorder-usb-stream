@@ -1,0 +1,54 @@
+# Usage, setup and troubleshooting
+
+## USB permissions
+
+The project needs raw read/write access to the camcorder USB node and on Linux the kernel normally binds `snd-usb-audio` to interfaces 1/2. Run the helper once after plugging in or replugging:
+
+```bash
+sudo ./scripts/prep_usb.sh
+```
+
+It finds the device by `054c:0045`, sets its `/dev/bus/usb/BBB/NNN` node to mode `666`, and unbinds `1-4:1.1` / `1-4:1.2` from `snd-usb-audio`.
+
+## Recording
+
+```bash
+python3 main.py --record clip.mp4 --seconds 10
+```
+
+Then inspect with `ffprobe clip.mp4`.
+
+## Livestreaming
+
+```bash
+python3 main.py --live
+```
+
+This opens an ffplay window with live video/audio. Press Ctrl-C in the terminal to stop; the helper drains USB URBs and releases the interfaces cleanly.
+
+For a headless test (no display/audio hardware):
+
+```bash
+SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy python3 main.py --live --nodisp
+```
+
+## Troubleshooting
+
+- `Sony camcorder 054c:0045 not found`: check `lsusb`; if missing, reconnect the camcorder and rerun `scripts/prep_usb.sh`.
+- `claim if0` / `claim if2` fails with EBUSY: rerun `scripts/prep_usb.sh` as root.
+- `ffplay exited` immediately: no graphical display or missing SDL audio/video output; try `--nodisp` or run in a desktop session.
+- `No complete frames found`: camera did not stream; rerun with `--no-init` removed so the vendor register sequence is replayed.
+- xHCI errors after stopping old experiments: `native/camcap` now drains URBs instead of discarding them; a replug and `prep_usb.sh` restores clean state.
+
+## Error handling
+
+The CLI validates inputs and environment before touching the camcorder:
+
+- `--seconds` must be finite and `> 0`; output directory must exist and be writable.
+- Checks for `ffmpeg`, `ffplay`, `unicorn`, `pefile`, and the native helpers/data files.
+- Checks that the USB device node is readable and writable; otherwise tells you to run `scripts/prep_usb.sh`.
+- `native/camcap` checks every USB claim/configure/write step, ignores SIGPIPE, reports the failing operation, drains pending isochronous URBs, and releases interfaces cleanly.
+- `record.py` reports capture/decoder/ffmpeg failures, removes partial output files, and cleans temp directories.
+- `decoder.py` validates each frame's decoded bit count, skips corrupt frames, and fails if all frames are bad.
+- `live.py` bounds its queues, reports if a FIFO writer fails, propagates child-process failures, and cleans up `camcap`/`ffmpeg`/`ffplay` on errors or Ctrl-C.
+- `prep_usb.sh` requires root, checks the device exists, and reports unbind/chmod failures.
