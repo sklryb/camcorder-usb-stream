@@ -34,6 +34,8 @@ def main():
     p.add_argument("--nodisp", action="store_true", help="pass -nodisp to ffplay (audio-only/headless)")
     p.add_argument("--device", help="USB device path (default: auto-detect 054c:0045)")
     p.add_argument("--quiet", action="store_true", help="suppress progress output")
+    p.add_argument("--usb-alt", type=int, choices=range(3, 7), help="force a USB setting (default: try 6 down to 3)")
+    p.add_argument("--stats", action="store_true", help="show USB, decoder, audio and timing statistics")
     a = p.parse_args()
     try:
         from camcorder.device import find_device, check_device_access
@@ -64,7 +66,7 @@ def main():
                 raise RuntimeError("Sony camcorder 054c:0045 not found on USB bus; reconnect it and run scripts/prep_usb.sh")
             check_device_access(dev)
             from camcorder import record
-            record.run(out, a.seconds, not a.no_init, dev, a.quiet)
+            record.run(out, a.seconds, not a.no_init, dev, a.quiet, a.usb_alt, a.stats)
             return 0
         if a.live:
             _validate_deps(need_ffplay=True)
@@ -73,7 +75,7 @@ def main():
                 raise RuntimeError("Sony camcorder 054c:0045 not found on USB bus; reconnect it and run scripts/prep_usb.sh")
             check_device_access(dev)
             from camcorder import live
-            live.run(not a.no_init, a.nodisp, dev, a.quiet)
+            live.run(not a.no_init, a.nodisp, dev, a.quiet, a.usb_alt, a.stats)
             return 0
     except KeyboardInterrupt:
         return 130

@@ -1,6 +1,7 @@
 import os, struct, subprocess, tempfile
 from bisect import bisect_right
 from .emu import DriverEmu
+from .stream import FrameParser, Stats
 from .config import (WIDTH, HEIGHT, FPS, FRAME_BYTES, AUDIO_RATE, AUDIO_CH,
                      AUDIO_BYTES_PER_SEC)
 
@@ -19,14 +20,18 @@ CTX_VALUES = {
 }
 
 def parse_capture(path):
-    d = open(path, "rb").read(); pos = 0; recs = []
-    while pos + 11 <= len(d):
-        t, = struct.unpack_from("<Q", d, pos); pos += 8
-        ep = d[pos]; ln = struct.unpack_from("<H", d, pos + 1)[0]; pos += 3
-        if pos + ln > len(d): break
-        data = d[pos:pos+ln]; pos += ln
-        recs.append((t, ep, data))
-    return recs
+    with open(path, "rb") as f:
+        while True:
+            header = f.read(11)
+            if not header:
+                return
+            if len(header) != 11:
+                raise RuntimeError("truncated capture header")
+            t, ep, length = struct.unpack("<QBH", header)
+            data = f.read(length)
+            if len(data) != length:
+                raise RuntimeError("truncated capture packet")
+            yield t, ep, data
 
 def init_decoder():
     emu = DriverEmu(); c = emu.ctx
@@ -45,7 +50,10 @@ def init_decoder():
 
 def decode_frame(pkg, payload):
     emu, c, obj, FBUF, FCTX, DESC, SRC = pkg
-    emu.mu.mem_write(SRC, payload)
+    if not payload or len(payload) >= FrameParser.max_size:
+        raise RuntimeError("invalid compressed frame size")
+    emu.mu.mem_write(SRC, payload.ljust(FrameParser.max_size, b"\0"))
+    emu.mu.mem_write(DESC, bytes(0x38))
     emu.w32(FCTX + 8, 0); emu.w32(FCTX + 0xc, 6)
     emu.w32(DESC + 0, FBUF); emu.w32(DESC + 4, FRAME_BYTES)
     emu.w32(DESC + 8, SRC); emu.w32(DESC + 0xc, len(payload))
@@ -55,10 +63,9 @@ def decode_frame(pkg, payload):
     emu.call(0x45791, [DESC])
     if emu.last_error:
         raise RuntimeError("frame decode emulator error: " + emu.last_error)
-    bits = emu.u32(obj + 0x3e28)
-    expected = len(payload) * 8
-    if bits > expected + 64 or bits < max(0, expected - 4096):
-        raise RuntimeError("malformed video frame (decoded %d bits, expected about %d)" % (bits, expected))
+    length, status = emu.u32(DESC + 0x10), emu.u32(DESC + 0x34)
+    if length != FRAME_BYTES or status != 0:
+        raise RuntimeError("incomplete video frame (output %d bytes, status %d)" % (length, status))
     return bytes(emu.mu.mem_read(FBUF, FRAME_BYTES))
 
 PCM_MS = AUDIO_BYTES_PER_SEC // 1000
@@ -97,90 +104,94 @@ def audio_timeline(packets):
 
     return pcm, offset, lost_ms
 
-def extract_frames(recs):
+def extract_frames(recs, stats=None):
     vstream = bytearray()
-    starts, times, packets = [], [], []
+    parser = FrameParser(stats or Stats())
+    spans, packets = [], []
     for t, ep, data in recs:
-        if ep == 0x82:
-            starts.append(len(vstream))
-            times.append(t)
-            vstream += data
-        elif ep == 0x83:
+        if ep == 0x83:
             packets.append((t, data))
-    marker = b"\xff" * 6
-    positions = []; p = 0
-    while True:
-        j = vstream.find(marker, p)
-        if j < 0: break
-        positions.append(j); p = j + len(marker)
+        else:
+            for start, payload in parser.feed(t, ep, data):
+                a = len(vstream)
+                vstream.extend(payload)
+                spans.append((a, len(vstream), start))
     pcm, offset, lost_ms = audio_timeline(packets)
-    frames = [(a, b, offset(times[bisect_right(starts, a) - 1]))
-              for a, b in zip(positions, positions[1:]) if 64 <= b-a < 100000]
+    frames = [(a, b, offset(t)) for a, b, t in spans]
     return vstream, frames, pcm, lost_ms
 
-def write_video(vf, frames, decode, quiet):
+def video_slots(frames):
     # Assign pictures to the PCM clock, not the number of successful decodes.
     # Allow sub-frame USB jitter before inserting or dropping a picture.
     base = frames[0][2]
-    written = repeated = dropped = decoded = 0
-    previous = b"\x80\x10" * (WIDTH * HEIGHT)
+    written = 0
     for idx, (a, b, offset) in enumerate(frames):
         target = (offset - base) / PCM_FRAME
         slot = written if abs(target - written) < 0.75 else round(target)
         if slot < written:
-            dropped += 1
             continue
+        yield slot, idx, a, b
+        written = slot + 1
+
+def write_video(vf, frames, decode, quiet, stats=None):
+    stats = stats or Stats()
+    written = 0
+    previous = b"\x80\x10" * (WIDTH * HEIGHT)
+    for slot, idx, a, b in video_slots(frames):
         try:
             picture = decode(a, b)
-            decoded += 1
+            stats.decoded += 1
         except RuntimeError as e:
-            if not quiet: print("bad frame %d: %s" % (idx, e), flush=True)
+            stats.rejected += 1
+            if not quiet and stats.rejected == 1: print("bad frame %d: %s" % (idx, e), flush=True)
             picture = None
         while written < slot:
             vf.write(previous)
             written += 1
-            repeated += 1
+            stats.repeated += 1
         if picture is None:
-            repeated += 1
+            stats.repeated += 1
         previous = picture or previous
         vf.write(previous)
         written += 1
-    if not decoded:
+    stats.dropped = len(frames) - stats.decoded - stats.rejected
+    if not stats.decoded:
         raise RuntimeError("all video frames failed to decode")
     if not quiet:
-        print("video: %d decoded, %d repeated, %d dropped" % (decoded, repeated, dropped), flush=True)
+        print("video: %d decoded, %d repeated, %d dropped" % (stats.decoded, stats.repeated, stats.dropped), flush=True)
     return written
 
-def convert_capture(cap, out, quiet=False):
-    vstream, frames, astream, lost_ms = extract_frames(parse_capture(cap))
+def convert_capture(cap, out, quiet=False, show_stats=False):
+    stats = Stats()
+    vstream, frames, astream, lost_ms = extract_frames(parse_capture(cap), stats)
+    stats.audio_gaps_ms = lost_ms
     if not frames:
         raise RuntimeError("No complete frames found in capture")
     pkg = init_decoder()
     tmpdir = tempfile.mkdtemp(prefix="camdec_")
-    vpath = os.path.join(tmpdir, "video.yuv")
     apath = os.path.join(tmpdir, "audio.pcm")
     try:
         def decode(a, b):
-            return decode_frame(pkg, bytes(vstream[a+8:b]))
-        with open(vpath, "wb") as vf:
-            written = write_video(vf, frames, decode, quiet)
-        dur = written / FPS
+            return decode_frame(pkg, bytes(vstream[a:b]))
         shift = frames[0][2] if astream else 0
-        need = written * PCM_FRAME
+        need = (max(slot for slot, *_ in video_slots(frames)) + 1) * PCM_FRAME
         with open(apath, "wb") as af:
             af.write(bytes(min(need, max(0, -shift))))
-            af.write(astream[max(0, shift):max(0, shift + need)])
+            af.write(memoryview(astream)[max(0, shift):max(0, shift + need)])
             af.write(bytes(need - af.tell()))
-        if not quiet:
-            print("output %.2fs; USB audio gaps filled: %d ms" % (dur, lost_ms), flush=True)
-            print("running ffmpeg...", flush=True)
         cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-               "-f", "rawvideo", "-pix_fmt", "uyvy422", "-s", f"{WIDTH}x{HEIGHT}", "-r", str(FPS), "-i", vpath,
+               "-f", "rawvideo", "-pix_fmt", "uyvy422", "-s", f"{WIDTH}x{HEIGHT}", "-r", str(FPS), "-i", "pipe:0",
                "-f", "s16le", "-ar", str(AUDIO_RATE), "-ac", str(AUDIO_CH), "-i", apath,
                "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
-               "-c:a", "aac", "-b:a", "128k", "-shortest", out]
-        subprocess.check_call(cmd)
-        if not quiet: print("wrote", out, flush=True)
+               "-c:a", "aac", "-b:a", "128k", out]
+        # Stream pictures directly: a ten-minute raw YUV file exceeds 2 GiB.
+        with subprocess.Popen(cmd, stdin=subprocess.PIPE) as encoder:
+            written = write_video(encoder.stdin, frames, decode, quiet, stats)
+            encoder.stdin.close()
+            if encoder.wait():
+                raise RuntimeError("ffmpeg failed to encode recording")
+        if show_stats:
+            stats.report(written)
         return out
     finally:
         import shutil; shutil.rmtree(tmpdir, ignore_errors=True)

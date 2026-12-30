@@ -35,7 +35,7 @@ pip install -r requirements.txt
 
 On Debian/Ubuntu you can alternatively use system packages: `sudo apt install python3-unicorn python3-pefile`.
 
-Build native helpers if needed:
+Build the native helpers after updating (required for matched USB bandwidth):
 
 ```bash
 make -C native
@@ -60,6 +60,8 @@ python3 main.py --check
 | `--no-init` | Skip replaying the camcorder vendor register initialization sequence. |
 | `--nodisp` | Add `-nodisp` to ffplay (audio-only / headless use). |
 | `--device PATH` | Override auto-detected USB device path. |
+| `--usb-alt {3,4,5,6}` | Force a USB bandwidth setting. By default capture starts at 6 and retries lower settings on bandwidth allocation failure. |
+| `--stats` | Report USB errors, camera overflows, frame counts, effective new-picture rate and audio gaps. |
 | `--quiet` | Suppress progress messages. |
 
 ## Project layout
@@ -82,4 +84,4 @@ docs/                    Protocol and architecture documentation
 - Video: 320x240, 25 fps, UYVY422 decoded and encoded to H.264 by ffmpeg
 - Audio: 16 kHz stereo S16_LE PCM, encoded to AAC by ffmpeg
 
-See `docs/architecture.md` and `docs/protocol.md` for implementation details.
+See `docs/usage.md` for diagnostics and `docs/architecture.md` and `docs/protocol.md` for implementation details.

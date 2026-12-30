@@ -1,6 +1,7 @@
 import errno, fcntl, os, signal, subprocess, tempfile, threading, queue, struct, shutil, time
-from .config import CAMCAP, WIDTH, HEIGHT, FPS, AUDIO_RATE, AUDIO_CH, AUDIO_BYTES_PER_SEC
-from .device import find_device, apply_init, check_device_access
+from .config import WIDTH, HEIGHT, FPS, AUDIO_RATE, AUDIO_CH, AUDIO_BYTES_PER_SEC
+from .device import find_device, apply_init, check_device_access, capture_command
+from .stream import FrameParser, Stats
 from . import decoder
 
 def _writer(path, q, stop_event, errors):
@@ -36,16 +37,18 @@ def _writer(path, q, stop_event, errors):
             try: os.close(fd)
             except Exception: pass
 
-def _latest(q, item):
+def _latest(q, item, stats):
     try:
         q.put_nowait(item)
     except queue.Full:
-        try: q.get_nowait()
+        try:
+            q.get_nowait()
+            stats.dropped += 1
         except queue.Empty: pass
         try: q.put_nowait(item)
         except queue.Full: pass
 
-def _decode(pkg, compressed, ready, stop, errors, quiet):
+def _decode(pkg, compressed, ready, stop, errors, quiet, stats):
     try:
         while not stop.is_set():
             try:
@@ -55,14 +58,16 @@ def _decode(pkg, compressed, ready, stop, errors, quiet):
             try:
                 frame = decoder.decode_frame(pkg, payload)
             except RuntimeError as e:
-                if not quiet: print("skipping bad frame:", e, flush=True)
+                stats.rejected += 1
+                if not quiet and stats.rejected == 1: print("skipping bad frame:", e, flush=True)
                 continue
-            _latest(ready, frame)
+            stats.decoded += 1
+            _latest(ready, frame, stats)
     except Exception as e:
         errors.append("video decoder failed: %s" % e)
         stop.set()
 
-def run(do_init=True, nodisp=False, dev=None, quiet=False):
+def run(do_init=True, nodisp=False, dev=None, quiet=False, usb_alt=None, show_stats=False):
     def _term(signum, frame): raise KeyboardInterrupt()
     try: signal.signal(signal.SIGTERM, _term)
     except Exception: pass
@@ -79,10 +84,13 @@ def run(do_init=True, nodisp=False, dev=None, quiet=False):
     ffmpeg = None; ffplay = None; camcap = None
     stop_event = threading.Event(); errors = []
     failure = None; user_stop = False; nframes = 0
+    stats = Stats()
+    parser = FrameParser(stats)
     try:
         os.mkfifo(vfifo); os.mkfifo(afifo)
         # Both inputs have known formats. Default PCM probing buffers seconds of audio.
-        inputs = ["-probesize", "32", "-analyzeduration", "1", "-thread_queue_size", "8"]
+        # Leave thread_queue_size at its default: some builds only accept it on outputs.
+        inputs = ["-probesize", "32", "-analyzeduration", "1"]
         ffmpeg_cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", *inputs,
             "-f", "rawvideo", "-pix_fmt", "uyvy422", "-s", f"{WIDTH}x{HEIGHT}", "-r", str(FPS), "-i", vfifo,
             *inputs, "-f", "s16le", "-ar", str(AUDIO_RATE), "-ac", str(AUDIO_CH), "-i", afifo,
@@ -96,23 +104,20 @@ def run(do_init=True, nodisp=False, dev=None, quiet=False):
         ffmpeg.stdout.close()
         vq = queue.Queue(maxsize=10); aq = queue.Queue(maxsize=10)
         compressed = queue.Queue(maxsize=1); ready = queue.Queue(maxsize=1)
-        threading.Thread(target=_decode, args=(pkg, compressed, ready, stop_event, errors, quiet), daemon=True).start()
+        threading.Thread(target=_decode, args=(pkg, compressed, ready, stop_event, errors, quiet, stats), daemon=True).start()
         threading.Thread(target=_writer, args=(vfifo, vq, stop_event, errors), daemon=True).start()
         threading.Thread(target=_writer, args=(afifo, aq, stop_event, errors), daemon=True).start()
-        camcap = subprocess.Popen([str(CAMCAP), dev, "0", "-"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        marker = b"\xff" * 6; pending = bytearray()
+        camcap = subprocess.Popen(capture_command(dev, 0, "-", usb_alt, show_stats), stdout=subprocess.PIPE)
         audio = bytearray()
         block = AUDIO_BYTES_PER_SEC // FPS
         picture = b"\x80\x10" * (WIDTH * HEIGHT)  # black UYVY until the first decode
-        repeats = 0
         last_audio = time.monotonic()
         if not quiet: print("streaming to ffplay (Ctrl-C to stop)...", flush=True)
         while not stop_event.is_set():
             if errors:
                 failure = errors[0]; break
             if camcap.poll() is not None:
-                err = camcap.stderr.read().decode("utf-8", "replace").strip()
-                failure = "USB capture exited (code %s)%s" % (camcap.returncode, (": " + err) if err else "")
+                failure = "USB capture exited (code %s)" % camcap.returncode
                 break
             if ffplay.poll() is not None:
                 failure = "ffplay exited (code %s); if headless try --nodisp, otherwise check display/audio" % ffplay.returncode
@@ -122,15 +127,19 @@ def run(do_init=True, nodisp=False, dev=None, quiet=False):
                 break
             hdr = camcap.stdout.read(11)
             if len(hdr) < 11:
-                if camcap.poll() is None: failure = "USB capture stream ended unexpectedly"
+                failure = "USB capture stream ended unexpectedly"
                 break
             ep = hdr[8]; ln = struct.unpack_from("<H", hdr, 9)[0]
             data = camcap.stdout.read(ln)
             if len(data) < ln:
-                if camcap.poll() is None: failure = "truncated capture record"
+                failure = "truncated capture record"
                 break
             if ep == 0x83:
-                last_audio = time.monotonic()
+                if data:
+                    last_audio = time.monotonic()
+                else:
+                    stats.audio_gaps_ms += 1
+                    data = bytes(decoder.PCM_MS)
                 # PCM is the clock. Allow two frames for USB assembly and decode,
                 # then send one picture per 40 ms even if the decoder falls behind.
                 audio.extend(data)
@@ -138,32 +147,23 @@ def run(do_init=True, nodisp=False, dev=None, quiet=False):
                     try:
                         picture = ready.get_nowait()
                         nframes += 1
-                        if not quiet and (nframes == 1 or nframes % 100 == 0):
-                            print("streaming: %d new frames, %d repeats" % (nframes, repeats), flush=True)
+                        if not quiet and not show_stats and (nframes == 1 or nframes % 100 == 0):
+                            print("streaming: %d new frames, %d repeats" % (nframes, stats.repeated), flush=True)
                     except queue.Empty:
-                        repeats += 1
+                        stats.repeated += 1
+                    if show_stats and (nframes + stats.repeated) % 100 == 0:
+                        stats.report(nframes + stats.repeated)
                     try:
                         aq.put_nowait(bytes(audio[:block]))
                         vq.put_nowait(picture)
                     except queue.Full:
                         raise RuntimeError("live playback stalled; audio/video FIFO queue full")
                     del audio[:block]
-            elif time.monotonic() - last_audio > 2:
+            else:
+                for _, payload in parser.feed(struct.unpack_from("<Q", hdr)[0], ep, data):
+                    _latest(compressed, payload, stats)
+            if time.monotonic() - last_audio > 2:
                 raise RuntimeError("no USB audio for 2 seconds; check the camcorder and rerun scripts/prep_usb.sh")
-            elif ep == 0x82:
-                pending += data
-                while not stop_event.is_set():
-                    if not pending.startswith(marker):
-                        j = pending.find(marker)
-                        if j < 0:
-                            if len(pending) > 5: del pending[:-5]
-                            break
-                        if j > 0: del pending[:j]
-                    j = pending.find(marker, 1)
-                    if j < 0: break
-                    raw = bytes(pending[:j]); del pending[:j]
-                    if 64 <= len(raw) < 100000:
-                        _latest(compressed, raw[8:])
     except KeyboardInterrupt:
         user_stop = True
         if not quiet: print("\nstopping...", flush=True)
@@ -190,6 +190,8 @@ def run(do_init=True, nodisp=False, dev=None, quiet=False):
                     try: p.kill()
                     except Exception: pass
         shutil.rmtree(tmpdir, ignore_errors=True)
+    if show_stats:
+        stats.report(nframes + stats.repeated)
     if not user_stop and (failure or errors):
         raise RuntimeError(failure or errors[0])
     if not quiet: print("stopped after %d frames" % nframes, flush=True)

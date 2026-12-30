@@ -11,8 +11,8 @@ USB camcorder (054c:0045)
 native/camcap  (usbfs isochronous capture, raw records)
         |
         v
-camcorder/decoder.py
-  - split video stream on 6-byte frame markers (ff ff ff ff ff ff)
+camcorder/stream.py + camcorder/decoder.py
+  - assemble aligned markers across packets and count camera overflow events
   - strip 8-byte frame header
   - decode each frame with Sony's codec via emulated sonyhcs.sys (Unicorn)
   - for recording, map frame timestamps to PCM sample positions
@@ -31,6 +31,8 @@ The video stream is not MJPEG/MPEG/H.264; it is a Sony-proprietary Huffman + DCT
 The capture helper preserves empty or failed audio slots as zero-length records. The converter replaces each with 1 ms of silence and keeps valid short packets intact. It estimates larger gaps between USB batches only if later timestamps confirm the delay. USB completion timestamps are approximate, since eight packets are reaped together.
 
 The first complete picture anchors the audio trim. Later pictures are placed on a 25 fps timeline using the PCM sample count near each capture timestamp. Missing or undecodable pictures repeat the previous image (black before the first successful decode). If the two clocks drift apart, pictures are repeated or dropped rather than cutting samples out of the audio.
+
+The converter sends decoded video directly to ffmpeg through stdin, avoiding a multi-gigabyte intermediate YUV file. It stages the MP4 beside the destination and replaces it only after successful encoding.
 
 ## Threading in --live
 

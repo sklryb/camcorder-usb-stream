@@ -1,7 +1,10 @@
 import glob, json, os, subprocess
-from .config import CTRL, INIT_OPS
+from .config import CAMCAP, CTRL, INIT_OPS
 
 VENDOR, PRODUCT = "054c", "0045"
+
+def capture_command(dev, seconds, output, usb_alt, stats):
+    return [str(CAMCAP), dev, str(seconds), output, str(usb_alt or "auto")] + (["--stats"] if stats else [])
 
 def find_device():
     for d in glob.glob("/sys/bus/usb/devices/*"):
