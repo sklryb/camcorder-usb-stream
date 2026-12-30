@@ -90,8 +90,11 @@ int main(int argc, char **argv) {
         if (!c) continue;
         int off = 0;
         for (int i = 0; i < c->urb->number_of_packets; i++) {
-            unsigned int al = c->urb->iso_frame_desc[i].actual_length;
-            if (al > 0 && write_record(f, now_ns(), c->ep, al, c->buf + off) < 0) {
+            const struct usbdevfs_iso_packet_desc *pkt = &c->urb->iso_frame_desc[i];
+            unsigned int al = pkt->status ? 0 : pkt->actual_length;
+            // In recordings, retain a zero-length record for a lost 1 ms audio slot.
+            if ((al > 0 || (f != stdout && c->ep == 0x83)) &&
+                write_record(f, now_ns(), c->ep, al, c->buf + off) < 0) {
                 fprintf(stderr, "output write failed: %s\n", strerror(errno)); stop_flag = 1; break;
             }
             off += c->maxpacket;

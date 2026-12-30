@@ -16,7 +16,7 @@ It is intentionally volatile and portable: it installs no udev rules or files un
 python3 main.py --record clip.mp4 --seconds 10
 ```
 
-Then inspect with `ffprobe clip.mp4`.
+Then inspect with `ffprobe clip.mp4`. Rebuild with `make -C native` after updating to enable missing USB audio slot detection. The recording summary reports repeated and dropped pictures and estimated USB audio gaps filled with silence, including startup slots before trimming.
 
 ## Livestreaming
 
@@ -25,6 +25,8 @@ python3 main.py --live
 ```
 
 This opens an ffplay window with live video/audio. Press Ctrl-C in the terminal to stop; the helper drains USB URBs and releases the interfaces cleanly.
+
+Live mode uses uncompressed PCM as the playback clock. The `repeats` counter shows how often an old picture was used because a new one wasn't ready. Occasional repeats are expected on slower hosts and don't discard audio. If the playback queues fill, live mode reports a stall instead of silently dropping audio.
 
 For a headless test (no display/audio hardware):
 
@@ -49,6 +51,6 @@ The CLI validates inputs and environment before touching the camcorder:
 - Checks that the USB device node is readable and writable; otherwise tells you to run `scripts/prep_usb.sh`.
 - `native/camcap` checks every USB claim/configure/write step, ignores SIGPIPE, reports the failing operation, drains pending isochronous URBs, and releases interfaces cleanly.
 - `record.py` reports capture/decoder/ffmpeg failures, removes partial output files, and cleans temp directories.
-- `decoder.py` validates each frame's decoded bit count, skips corrupt frames, and fails if all frames are bad.
+- `decoder.py` validates each frame's decoded bit count, replaces corrupt pictures during recording, and fails if all frames are bad.
 - `live.py` bounds its queues, reports if a FIFO writer fails, propagates child-process failures, and cleans up `camcap`/`ffmpeg`/`ffplay` on errors or Ctrl-C.
 - `prep_usb.sh` requires root, checks the device exists, and reports unbind/chmod failures.

@@ -1,4 +1,5 @@
 import os, struct, subprocess, tempfile
+from bisect import bisect_right
 from .emu import DriverEmu
 from .config import (WIDTH, HEIGHT, FPS, FRAME_BYTES, AUDIO_RATE, AUDIO_CH,
                      AUDIO_BYTES_PER_SEC)
@@ -60,32 +61,98 @@ def decode_frame(pkg, payload):
         raise RuntimeError("malformed video frame (decoded %d bits, expected about %d)" % (bits, expected))
     return bytes(emu.mu.mem_read(FBUF, FRAME_BYTES))
 
+PCM_MS = AUDIO_BYTES_PER_SEC // 1000
+PCM_FRAME = AUDIO_BYTES_PER_SEC // FPS
+
+def audio_timeline(packets):
+    """Map monotonic capture times to PCM offsets, retaining short USB packets."""
+    pcm = bytearray()
+    times, offsets = [], []
+    lost_ms = 0
+    for i, (t, data) in enumerate(packets):
+        # camcap reaps eight 1 ms packets together. A delayed reap can be
+        # followed by a burst, so confirm a long gap against later packets.
+        if i >= 8 and t - packets[i-1][0] > 16_000_000 and i+32 < len(packets):
+            # Compare the same position in successive batches, not adjacent
+            # packets: even a normal batch boundary is about 8 ms apart.
+            gap = min((packets[i+k][0] - packets[i-8][0]) / 1e6 - k - 8
+                      for k in range(0, min(129, len(packets)-i), 8))
+            if gap > 12:
+                missing = round(gap / 8) * 8
+                pcm.extend(bytes(missing * PCM_MS))
+                lost_ms += missing
+        if i % 8 == 0:
+            times.append(t)
+            offsets.append(len(pcm))
+        if not data:
+            lost_ms += 1
+            data = bytes(PCM_MS)
+        pcm.extend(data)
+
+    def offset(t):
+        if not times:
+            return round(t * AUDIO_RATE / 1e9) * AUDIO_CH * 2
+        i = max(0, bisect_right(times, t) - 1)
+        return offsets[i] + round((t - times[i]) * AUDIO_RATE / 1e9) * AUDIO_CH * 2
+
+    return pcm, offset, lost_ms
+
 def extract_frames(recs):
-    vstream = bytearray(); vchunks = []
-    astream = bytearray(); audio_start_t = None
+    vstream = bytearray()
+    starts, times, packets = [], [], []
     for t, ep, data in recs:
         if ep == 0x82:
-            s = len(vstream); vstream += data; vchunks.append((s, len(vstream), t))
+            starts.append(len(vstream))
+            times.append(t)
+            vstream += data
         elif ep == 0x83:
-            if audio_start_t is None: audio_start_t = t
-            astream += data
+            packets.append((t, data))
     marker = b"\xff" * 6
     positions = []; p = 0
     while True:
         j = vstream.find(marker, p)
         if j < 0: break
-        positions.append(j); p = j + 1
-    def time_at(pos):
-        for s, e, t in vchunks:
-            if s <= pos < e: return t
-        return vchunks[-1][2] if vchunks else 0
-    frames = [(positions[i], positions[i+1]) for i in range(len(positions)-1)
-              if 64 <= positions[i+1]-positions[i] < 100000]
-    return vstream, frames, time_at, astream, audio_start_t
+        positions.append(j); p = j + len(marker)
+    pcm, offset, lost_ms = audio_timeline(packets)
+    frames = [(a, b, offset(times[bisect_right(starts, a) - 1]))
+              for a, b in zip(positions, positions[1:]) if 64 <= b-a < 100000]
+    return vstream, frames, pcm, lost_ms
+
+def write_video(vf, frames, decode, quiet):
+    # Assign pictures to the PCM clock, not the number of successful decodes.
+    # Allow sub-frame USB jitter before inserting or dropping a picture.
+    base = frames[0][2]
+    written = repeated = dropped = decoded = 0
+    previous = b"\x80\x10" * (WIDTH * HEIGHT)
+    for idx, (a, b, offset) in enumerate(frames):
+        target = (offset - base) / PCM_FRAME
+        slot = written if abs(target - written) < 0.75 else round(target)
+        if slot < written:
+            dropped += 1
+            continue
+        try:
+            picture = decode(a, b)
+            decoded += 1
+        except RuntimeError as e:
+            if not quiet: print("bad frame %d: %s" % (idx, e), flush=True)
+            picture = None
+        while written < slot:
+            vf.write(previous)
+            written += 1
+            repeated += 1
+        if picture is None:
+            repeated += 1
+        previous = picture or previous
+        vf.write(previous)
+        written += 1
+    if not decoded:
+        raise RuntimeError("all video frames failed to decode")
+    if not quiet:
+        print("video: %d decoded, %d repeated, %d dropped" % (decoded, repeated, dropped), flush=True)
+    return written
 
 def convert_capture(cap, out, quiet=False):
-    recs = parse_capture(cap)
-    vstream, frames, time_at, astream, audio_start_t = extract_frames(recs)
+    vstream, frames, astream, lost_ms = extract_frames(parse_capture(cap))
     if not frames:
         raise RuntimeError("No complete frames found in capture")
     pkg = init_decoder()
@@ -93,35 +160,19 @@ def convert_capture(cap, out, quiet=False):
     vpath = os.path.join(tmpdir, "video.yuv")
     apath = os.path.join(tmpdir, "audio.pcm")
     try:
-        written = 0
-        skipped = 0
+        def decode(a, b):
+            return decode_frame(pkg, bytes(vstream[a+8:b]))
         with open(vpath, "wb") as vf:
-            for idx, (a, b) in enumerate(frames):
-                try:
-                    fb = decode_frame(pkg, bytes(vstream[a+8:b]))
-                    vf.write(fb); written += 1
-                except RuntimeError as e:
-                    skipped += 1
-                    if not quiet: print("skipping frame %d: %s" % (idx, e), flush=True)
-            if written == 0:
-                raise RuntimeError("all %d video frames failed to decode" % len(frames))
-            if skipped and not quiet:
-                print("decoded %d frames, skipped %d corrupt frames" % (written, skipped), flush=True)
+            written = write_video(vf, frames, decode, quiet)
         dur = written / FPS
-        if audio_start_t is None:
-            astream = bytearray(int(round(dur * AUDIO_BYTES_PER_SEC)))
-        else:
-            shift = int(round((time_at(frames[0][0]) - audio_start_t) / 1e9 * AUDIO_BYTES_PER_SEC))
-            shift = (shift // 4) * 4
-            if shift >= 0:
-                astream = astream[shift:] if shift < len(astream) else bytearray()
-            else:
-                astream = bytearray(-shift) + astream
-        need = (int(round(dur * AUDIO_BYTES_PER_SEC)) // 4) * 4
-        astream = astream[:need] if len(astream) >= need else astream + bytearray(need - len(astream))
-        open(apath, "wb").write(astream)
+        shift = frames[0][2] if astream else 0
+        need = written * PCM_FRAME
+        with open(apath, "wb") as af:
+            af.write(bytes(min(need, max(0, -shift))))
+            af.write(astream[max(0, shift):max(0, shift + need)])
+            af.write(bytes(need - af.tell()))
         if not quiet:
-            print("decoded %d frames (%.2fs), audio %.2fs" % (written, dur, len(astream)/AUDIO_BYTES_PER_SEC), flush=True)
+            print("output %.2fs; USB audio gaps filled: %d ms" % (dur, lost_ms), flush=True)
             print("running ffmpeg...", flush=True)
         cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
                "-f", "rawvideo", "-pix_fmt", "uyvy422", "-s", f"{WIDTH}x{HEIGHT}", "-r", str(FPS), "-i", vpath,

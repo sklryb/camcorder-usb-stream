@@ -53,7 +53,7 @@ python3 main.py --check
 
 | Option | Meaning |
 | --- | --- |
-| `--live` | Live decode and playback through ffplay (H.264/AAC in MPEG-TS over a pipe). |
+| `--live` | Live playback through ffplay (raw video and PCM in a local NUT pipe). |
 | `--record FILE` | Record a clip to `FILE` (mp4). |
 | `--check` | Check whether USB device `054c:0045` is connected. |
 | `--seconds N` | Recording duration for `--record` (default `10`). |
@@ -77,7 +77,7 @@ scripts/prep_usb.sh      Root helper: chmod USB node + unbind snd-usb-audio
 docs/                    Protocol and architecture documentation
 ```
 
-## Output format
+## Recording format
 
 - Video: 320x240, 25 fps, UYVY422 decoded and encoded to H.264 by ffmpeg
 - Audio: 16 kHz stereo S16_LE PCM, encoded to AAC by ffmpeg
