@@ -4,6 +4,9 @@ Capture video and audio from a Sony DCR-TRV140E (USB ID `054c:0045`) on Linux, d
 
 The camcorder is **not UVC/UAC**. Its video interface is vendor-specific, so normal tools like OBS, V4L2, or `ffmpeg -f v4l2` do not work. This project drives the camcorder's vendor registers, captures the raw isochronous USB endpoints, decodes the Sony Huffman/DCT stream via `sonyhcs.sys` under emulation, and feeds raw video/audio to ffmpeg.
 
+> [!NOTE]
+> AI disclaimer: This project was entirely vibecoded.
+
 ## Quick start
 
 ```bash
