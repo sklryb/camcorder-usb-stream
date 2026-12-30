@@ -8,7 +8,7 @@ The project needs raw read/write access to the camcorder USB node and on Linux t
 sudo ./scripts/prep_usb.sh
 ```
 
-It finds the device by `054c:0045`, sets its `/dev/bus/usb/BBB/NNN` node to mode `666`, and unbinds `1-4:1.1` / `1-4:1.2` from `snd-usb-audio`.
+It is intentionally volatile and portable: it installs no udev rules or files under `/etc`. It finds the device by `054c:0045`, chowns `/dev/bus/usb/BBB/NNN` to the invoking sudo user's primary group with mode `0660` (or use `--user NAME`), and unbinds `snd-usb-audio` only from the camcorder's own interfaces. Replugging or rebooting restores kernel defaults.
 
 ## Recording
 

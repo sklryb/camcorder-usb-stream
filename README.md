@@ -25,13 +25,23 @@ python3 main.py --live
 - Linux USB access (root for `scripts/prep_usb.sh`, or equivalent udev rule)
 - `ffmpeg` and `ffplay`
 - `gcc` and `make`
-- Python 3 with `unicorn` and `pefile` (Debian: `python3-unicorn python3-pefile`)
+- Python 3 with `unicorn` and `pefile`
+
+Install Python dependencies:
+
+```bash
+pip install -r requirements.txt
+```
+
+On Debian/Ubuntu you can alternatively use system packages: `sudo apt install python3-unicorn python3-pefile`.
 
 Build native helpers if needed:
 
 ```bash
 make -C native
 ```
+
+`scripts/prep_usb.sh` is volatile: it installs no udev rules or `/etc` files, only grants the invoking user (or `--user USER`) access to the current USB device node and unbinds `snd-usb-audio` from that camcorder's interfaces only.
 
 ## CLI options
 
